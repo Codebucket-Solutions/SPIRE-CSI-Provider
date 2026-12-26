@@ -49,7 +49,7 @@ func run(log *slog.Logger) error {
 	flag.StringVar(&cfg.IDPrefix, "id-prefix", "/app/", "path before the namespace in a SPIFFE ID")
 	flag.StringVar(&cfg.KubeletPods, "kubelet-pods", "/var/lib/kubelet/pods", "kubelet pods folder")
 	flag.DurationVar(&cfg.Timeout, "timeout", 25*time.Second, "longest time to spend on one request")
-	flag.Func("token", "token file and its audience, as file=audience; repeatable", func(v string) error {
+	flag.Func("token", "token file and its audience, as file=audience; {namespace} is the pod's namespace; repeatable", func(v string) error {
 		name, audience, ok := strings.Cut(v, "=")
 		if _, exists := cfg.Tokens[name]; !ok || exists {
 			return errors.New("must be a unique file=audience")
