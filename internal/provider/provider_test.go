@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -193,6 +195,27 @@ func TestApplicationSettingsAreIgnored(t *testing.T) {
 	for _, s := range a.Asked {
 		if s != "pod-uid:"+uidA {
 			t.Errorf("asked SPIRE for %s", s)
+		}
+	}
+}
+
+func TestAudienceHasTheNamespace(t *testing.T) {
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	p.cfg.Tokens = map[string]string{"token": "app://{namespace}"}
+	for uid, ns := range map[string]string{uidA: "shop", uidB: "bank"} {
+		a.Register(uid, ns)
+		r, err := p.Mount(context.Background(), request(uid, ns, map[string]string{"namespace": "evil"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var claims struct{ Aud []string }
+		payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(files(r)["token"], ".")[1])
+		if err := json.Unmarshal(payload, &claims); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(claims.Aud, []string{"app://" + ns}) {
+			t.Errorf("audience for %s is %q", ns, claims.Aud)
 		}
 	}
 }

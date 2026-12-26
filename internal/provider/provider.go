@@ -56,7 +56,7 @@ var Version = "0.0.0"
 type Config struct {
 	TrustDomain string
 	IDPrefix    string            // for example /app/
-	Tokens      map[string]string // file name to audience
+	Tokens      map[string]string // file name to audience, which may contain {namespace}
 	KubeletPods string            // for example /var/lib/kubelet/pods
 	Timeout     time.Duration     // longest time spent on one request
 	RetryDelay  time.Duration     // first delay between attempts
@@ -244,6 +244,7 @@ func (p *Provider) fetch(ctx context.Context, who pod) (map[string][]byte, error
 		"ca.crt":  encodeCerts(bundle),
 	}
 	for name, audience := range p.cfg.Tokens {
+		audience = strings.ReplaceAll(audience, "{namespace}", who.namespace)
 		token, err := p.token(ctx, selectors, id, audience)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)

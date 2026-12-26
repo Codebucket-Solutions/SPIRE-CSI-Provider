@@ -15,7 +15,8 @@ the pod can start with an empty folder.
 
 - Only the pod namespace and UID that the kubelet reports are used.
 - The SPIFFE ID must be `spiffe://<trust domain><id prefix><namespace>`. Any other answer is refused.
-- Token audiences are set on the command line. Settings in the pod or its `SecretProviderClass` are ignored.
+- Token audiences are set on the command line. `{namespace}` in an audience becomes the pod's namespace,
+  for example `-token=token=app://{namespace}`. Settings in the pod or its `SecretProviderClass` are ignored.
 
 ## Requirements
 
