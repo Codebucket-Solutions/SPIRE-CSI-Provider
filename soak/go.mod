@@ -6,7 +6,7 @@ require (
 	github.com/Codebucket-Solutions/SPIRE-CSI-Provider v0.0.0
 	github.com/container-storage-interface/spec v1.12.0
 	github.com/spiffe/spire-api-sdk v1.16.1
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.86.0
 	k8s.io/apimachinery v0.37.1
 	sigs.k8s.io/controller-runtime v0.25.2
 	sigs.k8s.io/secrets-store-csi-driver v1.6.2
