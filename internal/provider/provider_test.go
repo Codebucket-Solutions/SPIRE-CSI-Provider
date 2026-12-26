@@ -1,0 +1,401 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	delegated "github.com/spiffe/spire-api-sdk/proto/spire/api/agent/delegatedidentity/v1"
+	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	csi "sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
+
+	"github.com/Codebucket-Solutions/SPIRE-CSI-Provider/internal/fakeagent"
+)
+
+const (
+	uidA = "aaaaaaaa-0000-4000-8000-000000000001"
+	uidB = "bbbbbbbb-0000-4000-8000-000000000002"
+)
+
+func serve(t *testing.T, a *fakeagent.Agent, sock string) *grpc.Server {
+	t.Helper()
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := grpc.NewServer()
+	delegated.RegisterDelegatedIdentityServer(s, a)
+	go s.Serve(l)
+	t.Cleanup(s.Stop)
+	return s
+}
+
+func setup(t *testing.T, timeout time.Duration, log io.Writer) (*Provider, *fakeagent.Agent, string, *grpc.Server) {
+	t.Helper()
+	a := fakeagent.New()
+	sock := filepath.Join(t.TempDir(), "a.sock")
+	s := serve(t, a, sock)
+
+	conn, err := grpc.NewClient(
+		"unix:"+sock,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  100 * time.Millisecond,
+				Multiplier: 1.6,
+				MaxDelay:   time.Second,
+			},
+			MinConnectTimeout: time.Second,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	cfg := Config{
+		TrustDomain: fakeagent.TrustDomain,
+		IDPrefix:    "/app/",
+		KubeletPods: "/var/lib/kubelet/pods",
+		Timeout:     timeout,
+		RetryDelay:  20 * time.Millisecond,
+		Tokens: map[string]string{
+			"token-entra": "api://AzureADTokenExchange",
+			"token-vault": "vault",
+		},
+	}
+	logger := slog.New(slog.NewJSONHandler(log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	p, err := New(cfg, delegated.NewDelegatedIdentityClient(conn), logger, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, a, sock, s
+}
+
+func request(uid, ns string, extra map[string]string) *csi.MountRequest {
+	attrs := map[string]string{
+		attrNamespace: ns,
+		attrPodName:   "web-0",
+		attrPodUID:    uid,
+	}
+	maps.Copy(attrs, extra)
+	b, _ := json.Marshal(attrs)
+	return &csi.MountRequest{
+		Attributes: string(b),
+		TargetPath: "/var/lib/kubelet/pods/" + uid + "/volumes/kubernetes.io~csi/identity-files/mount",
+	}
+}
+
+func files(r *csi.MountResponse) map[string]string {
+	m := map[string]string{}
+	for _, f := range r.GetFiles() {
+		m[f.Path] = string(f.Contents)
+	}
+	return m
+}
+
+func TestDeliversFiveFiles(t *testing.T) {
+	var log bytes.Buffer
+	p, a, _, _ := setup(t, 2*time.Second, &log)
+	a.Register(uidA, "shop-staging", "web.shop-staging.svc")
+	r, err := p.Mount(context.Background(), request(uidA, "shop-staging", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := files(r)
+	if len(f) != 5 {
+		t.Fatalf("got %d files", len(f))
+	}
+	pair, err := tls.X509KeyPair([]byte(f["tls.crt"]), []byte(f["tls.key"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name := pair.Leaf.Subject.CommonName; name != "shop-staging" {
+		t.Errorf("CN is %q", name)
+	}
+	if err := pair.Leaf.VerifyHostname("web.shop-staging.svc"); err != nil {
+		t.Error(err)
+	}
+	if id := pair.Leaf.URIs[0].String(); id != "spiffe://example.test/app/shop-staging" {
+		t.Errorf("SPIFFE ID is %q", id)
+	}
+
+	for _, x := range r.Files {
+		if x.Mode != 0o444 {
+			t.Errorf("%s has mode %o", x.Path, x.Mode)
+		}
+	}
+	for _, v := range r.ObjectVersion {
+		if v.Version != "1" {
+			t.Error("version reveals something about the content")
+		}
+	}
+	// Nothing secret may be logged, even at debug level.
+	for name, content := range f {
+		for _, line := range strings.Split(strings.TrimSpace(content), "\n") {
+			if len(line) > 30 && !strings.HasPrefix(line, "-----") && strings.Contains(log.String(), line) {
+				t.Errorf("%s is in the log", name)
+			}
+		}
+	}
+}
+
+// The pod and its SecretProviderClass control every attribute except those the
+// kubelet sets. None of them may have any effect.
+func TestApplicationSettingsAreIgnored(t *testing.T) {
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	a.Register(uidA, "shop", "x")
+	a.Register(uidB, "bank", "x")
+	plain, err := p.Mount(context.Background(), request(uidA, "shop", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostile, err := p.Mount(context.Background(), request(uidA, "shop", map[string]string{
+		"audience":    "bank",
+		"spiffeID":    "spiffe://example.test/app/bank",
+		"selectors":   "k8s:pod-uid:" + uidB,
+		"trustDomain": "evil",
+		"objects":     "- type: jwt-svid\n  audience: [bank]\n  paths: [../../x]",
+		"token-vault": "bank",
+		"pod.uid":     uidB,
+		"namespace":   "bank",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := files(plain), files(hostile)
+	if len(x) != len(y) {
+		t.Fatal("different files")
+	}
+	for k := range x {
+		if x[k] != y[k] {
+			t.Errorf("%s changed", k)
+		}
+	}
+	for _, s := range a.Asked {
+		if s != "pod-uid:"+uidA {
+			t.Errorf("asked SPIRE for %s", s)
+		}
+	}
+}
+
+func TestRejectsBadRequests(t *testing.T) {
+	p, a, _, _ := setup(t, time.Second, io.Discard)
+	a.Register(uidA, "shop")
+	a.Register(uidB, "bank")
+	other := request(uidA, "shop", nil)
+	other.TargetPath = request(uidB, "bank", nil).TargetPath
+	climb := request(uidA, "shop", nil)
+	climb.TargetPath = "/var/lib/kubelet/pods/" + uidA + "/volumes/../../" + uidB + "/volumes/x"
+	cases := map[string]*csi.MountRequest{
+		"target of another pod": other,
+		"path traversal":        climb,
+		"empty":                 {},
+		"not JSON":              {Attributes: "x"},
+		"no uid":                request("", "shop", nil),
+		"selector injected":     request("*", "shop", nil),
+		"namespace climbs":      request(uidA, "../bank", nil),
+		"namespace slash":       request(uidA, "shop/x", nil),
+		"namespace query":       request(uidA, "shop?x", nil),
+		"namespace newline":     request(uidA, "shop\n", nil),
+	}
+	for name, r := range cases {
+		if resp, err := p.Mount(context.Background(), r); err == nil || resp != nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	if len(a.Asked) != 0 {
+		t.Error("SPIRE was asked for a rejected request")
+	}
+}
+
+// A wrong answer from SPIRE must never reach a pod.
+func TestRejectsWrongAnswers(t *testing.T) {
+	type certResponse = *delegated.SubscribeToX509SVIDsResponse
+	type tokenResponse = *delegated.FetchJWTSVIDsResponse
+
+	// The agent reuses its answers, so a changed one must be a copy.
+	cert := func(change func(*delegated.X509SVIDWithKey)) func(certResponse) {
+		return func(r certResponse) {
+			c := proto.CloneOf(r.X509Svids[0])
+			change(c)
+			r.X509Svids[0] = c
+		}
+	}
+	token := func(change func(*types.JWTSVID)) func(tokenResponse) {
+		return func(r tokenResponse) {
+			c := proto.CloneOf(r.Svids[0])
+			change(c)
+			r.Svids[0] = c
+		}
+	}
+	setToken := func(id string, audience []string, expires time.Time) func(tokenResponse) {
+		return token(func(s *types.JWTSVID) { s.Token = fakeagent.Token(id, audience, expires) })
+	}
+
+	certs := map[string]func(certResponse){
+		"two identities": func(r certResponse) { r.X509Svids = append(r.X509Svids, r.X509Svids[0]) },
+		"wrong ID":       cert(func(s *delegated.X509SVIDWithKey) { s.X509Svid.Id.Path = "/app/bank" }),
+		"wrong key":      cert(func(s *delegated.X509SVIDWithKey) { s.X509SvidKey = []byte("x") }),
+		"no chain":       cert(func(s *delegated.X509SVIDWithKey) { s.X509Svid.CertChain = nil }),
+	}
+
+	good := "spiffe://example.test/app/shop"
+	later := time.Now().Add(time.Hour)
+	tokens := map[string]func(tokenResponse){
+		"two tokens":     func(r tokenResponse) { r.Svids = append(r.Svids, r.Svids[0]) },
+		"no token":       func(r tokenResponse) { r.Svids = nil },
+		"wrong token ID": token(func(s *types.JWTSVID) { s.Id.Path = "/app/bank" }),
+		"wrong subject":  setToken("spiffe://example.test/app/bank", []string{"vault"}, later),
+		"wrong audience": setToken(good, []string{"other"}, later),
+		"two audiences":  setToken(good, []string{"vault", "other"}, later),
+		"expired":        setToken(good, []string{"vault"}, time.Now().Add(-time.Second)),
+		"garbage":        token(func(s *types.JWTSVID) { s.Token = "x" }),
+	}
+
+	check := func(name string, set func(*fakeagent.Agent)) {
+		t.Run(name, func(t *testing.T) {
+			p, a, _, _ := setup(t, 150*time.Millisecond, io.Discard)
+			p.cfg.Tokens = map[string]string{"token-vault": "vault"}
+			a.Register(uidA, "shop")
+			set(a)
+
+			if r, err := p.Mount(context.Background(), request(uidA, "shop", nil)); err == nil || r != nil {
+				t.Error("accepted")
+			}
+		})
+	}
+	for n, f := range certs {
+		check(n, func(a *fakeagent.Agent) { a.ChangeCert = f })
+	}
+	for n, f := range tokens {
+		check(n, func(a *fakeagent.Agent) { a.ChangeToken = f })
+	}
+	check("unknown CA", func(a *fakeagent.Agent) { a.Bundle = fakeagent.New().Bundle })
+	check("registered to another namespace", func(a *fakeagent.Agent) { a.Register(uidA, "bank") })
+}
+
+func TestWaitsForRegistration(t *testing.T) {
+	p, a, _, _ := setup(t, 5*time.Second, io.Discard)
+	p.cfg.RetryDelay = time.Minute // it must not need a second attempt
+	time.AfterFunc(700*time.Millisecond, func() { a.Register(uidA, "shop") })
+	if _, err := p.Mount(context.Background(), request(uidA, "shop", nil)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnregisteredPodGetsNothing(t *testing.T) {
+	var log bytes.Buffer
+	p, a, _, _ := setup(t, 300*time.Millisecond, &log)
+	a.Register(uidB, "shop") // same namespace, other pod
+	start := time.Now()
+	r, err := p.Mount(context.Background(), request(uidA, "shop", nil))
+	if err == nil || r != nil {
+		t.Fatal("identity delivered")
+	}
+	if status.Code(err) != codes.Internal {
+		t.Fatal("the kubelet would keep the empty folder after this error code")
+	}
+	if !strings.Contains(log.String(), "SPIRE has no identity for this pod") {
+		t.Error("the log does not give the reason")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("did not stop at its time limit")
+	}
+}
+
+func TestSurvivesAgentRestart(t *testing.T) {
+	p, a, sock, s := setup(t, 8*time.Second, io.Discard)
+	a.Register(uidA, "shop")
+	if _, err := p.Mount(context.Background(), request(uidA, "shop", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Stop()
+	if p.Ready(t.Context()) == nil {
+		t.Error("ready without an agent")
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.Mount(context.Background(), request(uidA, "shop", nil))
+		result <- err
+	}()
+	time.Sleep(time.Second)
+	serve(t, a, sock)
+
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Ready(t.Context()); err != nil {
+		t.Error(err)
+	}
+}
+
+// Many pods at once, with failing calls: every pod gets its own identity only.
+func TestManyPodsStayIsolated(t *testing.T) {
+	p, a, _, _ := setup(t, 20*time.Second, io.Discard)
+	a.ErrorRate = 0.05
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			ns := fmt.Sprintf("app-%d", i)
+			uid := fmt.Sprintf("%s%02x", uidA[:34], i)
+			a.Register(uid, ns)
+			for range 5 {
+				r, err := p.Mount(context.Background(), request(uid, ns, nil))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				f := files(r)
+				pair, err := tls.X509KeyPair([]byte(f["tls.crt"]), []byte(f["tls.key"]))
+				if err != nil || pair.Leaf.URIs[0].Path != "/app/"+ns {
+					t.Errorf("%s got a wrong certificate", ns)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestConfigIsChecked(t *testing.T) {
+	ok := Config{
+		TrustDomain: "x",
+		IDPrefix:    "/app/",
+		KubeletPods: "/p",
+		Timeout:     1,
+		RetryDelay:  1,
+	}
+	cases := map[string]func(*Config){
+		"trust domain": func(c *Config) { c.TrustDomain = "" },
+		"prefix":       func(c *Config) { c.IDPrefix = "app" },
+		"replaces key": func(c *Config) { c.Tokens = map[string]string{"tls.key": "a"} },
+		"climbs":       func(c *Config) { c.Tokens = map[string]string{"../a": "a"} },
+		"no audience":  func(c *Config) { c.Tokens = map[string]string{"a": ""} },
+	}
+	for name, change := range cases {
+		c := ok
+		change(&c)
+		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
