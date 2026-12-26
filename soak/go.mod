@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/Codebucket-Solutions/SPIRE-CSI-Provider v0.0.0
-	github.com/container-storage-interface/spec v1.12.0
+	github.com/container-storage-interface/spec v1.14.0
 	github.com/spiffe/spire-api-sdk v1.16.1
 	google.golang.org/grpc v1.85.0
 	k8s.io/apimachinery v0.37.1
