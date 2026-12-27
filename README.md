@@ -19,7 +19,11 @@ the pod can start with an empty folder.
   for example `-token=token=app://{namespace}`. `{app}` is the namespace without the `-environment-suffix`
   at its end: with `-environment-suffix=-staging`, `shop` and `shop-staging` both get `app://shop` from
   `app://{app}`. Environments then share an audience, so receivers must also check the SPIFFE ID (subject).
-  Settings in the pod or its `SecretProviderClass` are ignored.
+- With `-audience-pattern`, the `audience` parameter of the `SecretProviderClass` replaces the token's audience.
+  The regular expression must match the whole value, otherwise the request is refused. It needs exactly one
+  `-token`. Without the parameter, the configured audience is used. A pod's inline `volumeAttributes` can
+  override the class, so if only the class may choose, block an `audience` attribute there with an admission policy.
+- All other settings in the pod or its `SecretProviderClass` are ignored.
 
 ## Requirements
 
@@ -45,6 +49,7 @@ gh attestation verify oci://ghcr.io/codebucket-solutions/spire-csi-provider:<ver
 |---|---|
 | `-trust-domain` | required |
 | `-token file=audience` | none, repeatable |
+| `-audience-pattern` | none (the `audience` parameter is ignored) |
 | `-id-prefix` | `/app/` |
 | `-environment-suffix` | none |
 | `-socket` | `/provider/spire.sock` |
@@ -63,10 +68,14 @@ metadata:
 spec:
   provider: spire
   parameters:
-    version: "1" # the driver requires a parameter; this provider ignores it
+    audience: app://shop # optional, used only with -audience-pattern
+    # The driver requires a parameter. Without any other, set version: "1", which is ignored.
 ```
 
 ## Security
+
+**With `-audience-pattern`, whoever can write a `SecretProviderClass` or a pod's volume attributes chooses
+the token audience. The cluster must protect both.**
 
 The provider can get the identity of every pod on its node, so treat it like root on that node.
 It needs root to open the two sockets, but not a privileged container. Never give
