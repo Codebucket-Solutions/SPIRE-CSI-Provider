@@ -3,7 +3,8 @@
 //
 // The pod is identified only by what the kubelet reports. Every other setting
 // in a request comes from the pod or its namespace and is ignored, except the
-// token audience when the operator allows it.
+// type of its SecretProviderClass and, for type custom, the token audience when
+// the operator allows it.
 package provider
 
 import (
@@ -32,10 +33,15 @@ import (
 )
 
 const (
-	attrNamespace = "csi.storage.k8s.io/pod.namespace"
-	attrPodName   = "csi.storage.k8s.io/pod.name"
-	attrPodUID    = "csi.storage.k8s.io/pod.uid"
-	attrAudience  = "audience" // from the class or the pod's volume attributes
+	attrNamespace      = "csi.storage.k8s.io/pod.namespace"
+	attrPodName        = "csi.storage.k8s.io/pod.name"
+	attrPodUID         = "csi.storage.k8s.io/pod.uid"
+	attrServiceAccount = "csi.storage.k8s.io/serviceAccount.name"
+	attrClass          = "secretProviderClass" // the class the driver loaded
+
+	// From the class or the pod's volume attributes.
+	attrType     = "type"
+	attrAudience = "audience"
 
 	// Only the pod mounts the volume, and its user ID is not known here.
 	fileMode = 0o444
@@ -59,9 +65,10 @@ var Version = "0.0.0"
 type Config struct {
 	TrustDomain       string
 	IDPrefix          string            // for example /app/
+	ClassName         string            // the SecretProviderClass any pod of a namespace may use
 	Tokens            map[string]string // file name to audience, which may contain {namespace} and {app}
 	EnvironmentSuffix string            // for example -staging; {app} is the namespace without it
-	AudiencePattern   string            // audiences a class or pod may choose; empty allows none
+	AudiencePattern   string            // audiences a custom class or pod may choose; empty allows none
 	KubeletPods       string            // for example /var/lib/kubelet/pods
 	Timeout           time.Duration     // longest time spent on one request
 	RetryDelay        time.Duration     // first delay between attempts
@@ -89,6 +96,9 @@ func New(
 	}
 	if !strings.HasPrefix(cfg.IDPrefix, "/") || !strings.HasSuffix(cfg.IDPrefix, "/") {
 		return nil, errors.New("the ID prefix must start and end with /")
+	}
+	if cfg.ClassName == "" {
+		return nil, errors.New("a class name is required")
 	}
 	if !path.IsAbs(cfg.KubeletPods) || cfg.Timeout <= 0 || cfg.RetryDelay <= 0 {
 		return nil, errors.New("the kubelet pods path must be absolute and the times positive")
@@ -159,6 +169,12 @@ type pod struct {
 	namespace, name, uid string
 }
 
+// class is what the SecretProviderClass of a request decides.
+type class struct {
+	custom   bool   // type custom, which also accepts <namespace>/<name>
+	audience string // replaces the configured one; empty keeps it
+}
+
 // Mount returns the complete set of files, or an error and no files at all.
 // On an error during renewal the driver keeps the files the pod already has.
 func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.MountResponse, error) {
@@ -170,7 +186,7 @@ func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.Mount
 		return nil, p.reject(p.log, err)
 	}
 	log := p.log.With("namespace", who.namespace, "pod", who.name, "pod_uid", who.uid)
-	audience, err := p.classAudience(attrs)
+	settings, err := p.readClass(attrs)
 	if err != nil {
 		return nil, p.reject(log, err)
 	}
@@ -183,7 +199,7 @@ func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.Mount
 	delay := p.cfg.RetryDelay
 	var last error
 	for attempt := 1; ; attempt++ {
-		files, err := p.fetch(ctx, who, audience)
+		files, err := p.fetch(ctx, who, settings)
 		if err == nil {
 			p.requests.WithLabelValues("ok").Inc()
 			if attempt > 1 {
@@ -255,25 +271,49 @@ func (p *Provider) identifyPod(req *csi.MountRequest) (pod, map[string]string, e
 	return who, attrs, nil
 }
 
-// classAudience returns the requested audience, or "" to use the configured one.
-// The pod's volume attributes override those of its SecretProviderClass.
-func (p *Provider) classAudience(attrs map[string]string) (string, error) {
+// readClass checks that the pod may use its class and returns what the class
+// decides. The pod's volume attributes override the parameters of the class,
+// but not the values that the kubelet sets.
+func (p *Provider) readClass(attrs map[string]string) (class, error) {
+	// So that a pod cannot use the class meant for another service account.
+	name := attrs[attrClass]
+	if name != p.cfg.ClassName && (name == "" || name != attrs[attrServiceAccount]) {
+		return class{}, fmt.Errorf("the SecretProviderClass must be named %s or after the pod's service account", p.cfg.ClassName)
+	}
+
+	// Anything but custom is an application, whose other parameters are ignored,
+	// so that a mistake in them never stops renewals.
+	if attrs[attrType] != "custom" {
+		return class{}, nil
+	}
 	audience, set := attrs[attrAudience]
 	if p.allowed == nil || !set {
-		return "", nil
+		return class{custom: true}, nil
 	}
 	if audience == "" || !p.allowed.MatchString(audience) {
-		return "", errors.New("the audience parameter of the SecretProviderClass is not allowed")
+		return class{}, errors.New("the audience parameter of the SecretProviderClass is not allowed")
 	}
-	return audience, nil
+	return class{custom: true, audience: audience}, nil
 }
 
-func (p *Provider) fetch(ctx context.Context, who pod, classAudience string) (map[string][]byte, error) {
-	id := "spiffe://" + p.cfg.TrustDomain + p.cfg.IDPrefix + who.namespace
+// allows reports whether a pod may have the ID that SPIRE registered for it. The
+// subject parameter is not compared: a running pod keeps its registered ID.
+func (p *Provider) allows(id, namespace string, custom bool) bool {
+	own := "spiffe://" + p.cfg.TrustDomain + p.cfg.IDPrefix + namespace
+	if id == own {
+		return true
+	}
+	name, below := strings.CutPrefix(id, own+"/")
+	return custom && below && namespacePattern.MatchString(name)
+}
+
+func (p *Provider) fetch(ctx context.Context, who pod, settings class) (map[string][]byte, error) {
 	selectors := []*types.Selector{{Type: "k8s", Value: "pod-uid:" + who.uid}}
 
 	// First, because this call waits until SPIRE has registered a new pod.
-	certs, key, err := p.certificate(ctx, selectors, id)
+	// Every token must have the ID of the certificate. If the ID changes in
+	// between, this attempt fails and the next one reads both again.
+	certs, key, id, err := p.certificate(ctx, selectors, who.namespace, settings.custom)
 	if err != nil {
 		return nil, fmt.Errorf("certificate: %w", err)
 	}
@@ -296,8 +336,8 @@ func (p *Provider) fetch(ctx context.Context, who pod, classAudience string) (ma
 	)
 	for name, audience := range p.cfg.Tokens {
 		audience = placeholders.Replace(audience)
-		if classAudience != "" {
-			audience = classAudience // New allows only one token in this case
+		if settings.audience != "" {
+			audience = settings.audience // New allows only one token in this case
 		}
 		token, err := p.token(ctx, selectors, id, audience)
 		if err != nil {
@@ -311,8 +351,9 @@ func (p *Provider) fetch(ctx context.Context, who pod, classAudience string) (ma
 func (p *Provider) certificate(
 	ctx context.Context,
 	selectors []*types.Selector,
-	id string,
-) ([]*x509.Certificate, []byte, error) {
+	namespace string,
+	custom bool,
+) ([]*x509.Certificate, []byte, string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // ends the subscription
 
@@ -320,43 +361,44 @@ func (p *Provider) certificate(
 		Selectors: selectors,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	update, err := stream.Recv()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	for len(update.GetX509Svids()) == 0 {
 		if update, err = stream.Recv(); err != nil {
-			return nil, nil, fmt.Errorf("SPIRE has no identity for this pod: %w", err)
+			return nil, nil, "", fmt.Errorf("SPIRE has no identity for this pod: %w", err)
 		}
 	}
 
 	if n := len(update.GetX509Svids()); n != 1 {
-		return nil, nil, fmt.Errorf("expected one identity, got %d", n)
+		return nil, nil, "", fmt.Errorf("expected one identity, got %d", n)
 	}
 	svid := update.GetX509Svids()[0]
-	if spiffeID(svid.GetX509Svid().GetId()) != id {
-		return nil, nil, errors.New("SPIRE returned a different identity")
+	id := spiffeID(svid.GetX509Svid().GetId())
+	if !p.allows(id, namespace, custom) {
+		return nil, nil, "", errors.New("SPIRE returned a different identity")
 	}
 
 	var certs []*x509.Certificate
 	for _, raw := range svid.GetX509Svid().GetCertChain() {
 		cert, err := x509.ParseCertificate(raw)
 		if err != nil {
-			return nil, nil, errors.New("certificate cannot be parsed")
+			return nil, nil, "", errors.New("certificate cannot be parsed")
 		}
 		certs = append(certs, cert)
 	}
 	if len(certs) == 0 || len(certs[0].URIs) != 1 || certs[0].URIs[0].String() != id {
-		return nil, nil, errors.New("certificate has a different identity")
+		return nil, nil, "", errors.New("certificate has a different identity")
 	}
 
 	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: svid.GetX509SvidKey()})
 	if _, err := tls.X509KeyPair(encodeCerts(certs), key); err != nil {
-		return nil, nil, errors.New("private key does not match the certificate")
+		return nil, nil, "", errors.New("private key does not match the certificate")
 	}
-	return certs, key, nil
+	return certs, key, id, nil
 }
 
 func (p *Provider) bundle(ctx context.Context) ([]*x509.Certificate, error) {

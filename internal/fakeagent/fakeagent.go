@@ -30,6 +30,7 @@ import (
 const TrustDomain = "example.test"
 
 type entry struct {
+	domain  string
 	id      string
 	dns     []string
 	cert    *delegated.X509SVIDWithKey
@@ -91,9 +92,21 @@ func (a *Agent) Register(uid, namespace string, dns ...string) {
 		e = &entry{tokens: map[string]*types.JWTSVID{}}
 		a.entries[uid] = e
 	}
+	e.domain = TrustDomain
 	e.id = "/app/" + namespace
 	e.dns = append([]string{namespace}, dns...)
 	e.cert = nil
+	a.notify()
+}
+
+// SetID gives a registered pod another ID, as a changed registration does.
+func (a *Agent) SetID(uid, domain, path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[uid]
+	e.domain, e.id = domain, path
+	e.cert = nil
+	clear(e.tokens)
 	a.notify()
 }
 
@@ -134,7 +147,7 @@ func (a *Agent) issue(e *entry) *delegated.X509SVIDWithKey {
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: e.dns[0]},
 		DNSNames:     e.dns,
-		URIs:         []*url.URL{{Scheme: "spiffe", Host: TrustDomain, Path: e.id}},
+		URIs:         []*url.URL{{Scheme: "spiffe", Host: e.domain, Path: e.id}},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		NotBefore:    time.Now().Add(-10 * time.Second),
 		NotAfter:     end,
@@ -145,7 +158,7 @@ func (a *Agent) issue(e *entry) *delegated.X509SVIDWithKey {
 	e.cert = &delegated.X509SVIDWithKey{
 		X509SvidKey: pk,
 		X509Svid: &types.X509SVID{
-			Id:        &types.SPIFFEID{TrustDomain: TrustDomain, Path: e.id},
+			Id:        &types.SPIFFEID{TrustDomain: e.domain, Path: e.id},
 			CertChain: [][]byte{raw},
 			ExpiresAt: end.Unix(),
 		},
@@ -232,9 +245,9 @@ func (a *Agent) FetchJWTSVIDs(
 	if t := e.tokens[aud]; t == nil || time.Until(time.Unix(t.ExpiresAt, 0)) <= limit {
 		exp := time.Now().Add(a.TokenLife)
 		e.tokens[aud] = &types.JWTSVID{
-			Id:        &types.SPIFFEID{TrustDomain: TrustDomain, Path: e.id},
+			Id:        &types.SPIFFEID{TrustDomain: e.domain, Path: e.id},
 			ExpiresAt: exp.Unix(),
-			Token:     Token("spiffe://"+TrustDomain+e.id, r.Audience, exp),
+			Token:     Token("spiffe://"+e.domain+e.id, r.Audience, exp),
 		}
 	}
 

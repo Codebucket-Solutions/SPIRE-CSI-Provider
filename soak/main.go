@@ -115,7 +115,7 @@ func (e *env) publish(ns, name, uid string) error {
 			},
 		},
 		VolumeContext: map[string]string{
-			"secretProviderClass":                    "identity",
+			"secretProviderClass":                    "workload-identity",
 			"audience":                               "hostile",
 			"objects":                                "hostile",
 			"csi.storage.k8s.io/pod.name":            name,
@@ -383,7 +383,7 @@ func main() {
 	}
 	for _, ns := range append(names, "no-parameters") {
 		class := &ssv1.SecretProviderClass{
-			ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: ns},
+			ObjectMeta: metav1.ObjectMeta{Name: "workload-identity", Namespace: ns},
 			Spec: ssv1.SecretProviderClassSpec{
 				Provider:   "spire",
 				Parameters: map[string]string{"version": "1"},

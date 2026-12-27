@@ -76,6 +76,7 @@ func setup(t *testing.T, timeout time.Duration, log io.Writer) (*Provider, *fake
 	cfg := Config{
 		TrustDomain: fakeagent.TrustDomain,
 		IDPrefix:    "/app/",
+		ClassName:   "workload-identity",
 		KubeletPods: "/var/lib/kubelet/pods",
 		Timeout:     timeout,
 		RetryDelay:  20 * time.Millisecond,
@@ -97,6 +98,9 @@ func request(uid, ns string, extra map[string]string) *csi.MountRequest {
 		attrNamespace: ns,
 		attrPodName:   "web-0",
 		attrPodUID:    uid,
+
+		attrClass:          "workload-identity",
+		attrServiceAccount: "default",
 	}
 	maps.Copy(attrs, extra)
 	b, _ := json.Marshal(attrs)
@@ -161,7 +165,7 @@ func TestDeliversFiveFiles(t *testing.T) {
 }
 
 // The pod and its SecretProviderClass control every attribute except those the
-// kubelet sets. Without an audience pattern, none of them may have any effect.
+// kubelet sets. For an application, none of these may have any effect.
 func TestApplicationSettingsAreIgnored(t *testing.T) {
 	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
 	a.Register(uidA, "shop", "x")
@@ -398,7 +402,9 @@ func TestAudienceFromTheClass(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, _ := classSetup(t, c.pattern)
-			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", c.extra))
+			extra := map[string]string{"type": "custom"}
+			maps.Copy(extra, c.extra)
+			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", extra))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -419,6 +425,7 @@ func TestRefusesOtherAudiences(t *testing.T) {
 		p, a := classSetup(t, pattern)
 		for _, value := range values {
 			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", map[string]string{
+				"type":     "custom",
 				"audience": value,
 				"other":    "do-not-repeat",
 			}))
@@ -436,6 +443,177 @@ func TestRefusesOtherAudiences(t *testing.T) {
 		if len(a.Asked) != 0 {
 			t.Error("SPIRE was asked for a rejected request")
 		}
+	}
+}
+
+func TestApplicationTypeIgnoresSubjectAndAudience(t *testing.T) {
+	for name, extra := range map[string]map[string]string{
+		"absent":       {},
+		"app":          {"type": "app"},
+		"empty":        {"type": ""},
+		"unknown":      {"type": "other"},
+		"wrong case":   {"type": "Custom"},
+		"with a space": {"type": "custom "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, a := classSetup(t, `app://[a-z-]+`)
+			extra["subject"] = "worker"
+			extra["audience"] = "not allowed"
+			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", extra))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, aud := claims(t, files(r)["token"])
+			if sub != "spiffe://example.test/app/shop-staging" {
+				t.Errorf("SPIFFE ID is %q", sub)
+			}
+			if !slices.Equal(aud, []string{"app://shop-staging"}) {
+				t.Errorf("audience is %q", aud)
+			}
+
+			a.SetID(uidA, fakeagent.TrustDomain, "/app/shop-staging/worker")
+			p.cfg.Timeout = 150 * time.Millisecond
+			if r, err := p.Mount(context.Background(), request(uidA, "shop-staging", extra)); err == nil || r != nil {
+				t.Error("a registered sub-ID was accepted")
+			}
+		})
+	}
+}
+
+func TestCustomTypeIDs(t *testing.T) {
+	const own = fakeagent.TrustDomain
+	for name, c := range map[string]struct {
+		domain, path string
+		ok           bool
+	}{
+		"namespace":              {own, "/app/shop", true},
+		"below the namespace":    {own, "/app/shop/worker", true},
+		"longest name":           {own, "/app/shop/" + strings.Repeat("a", 63), true},
+		"another namespace":      {own, "/app/bank", false},
+		"below another":          {own, "/app/bank/worker", false},
+		"longer namespace":       {own, "/app/shopx", false},
+		"below longer namespace": {own, "/app/shopx/worker", false},
+		"nested":                 {own, "/app/shop/a/b", false},
+		"trailing slash":         {own, "/app/shop/", false},
+		"climbs":                 {own, "/app/shop/..", false},
+		"not a name":             {own, "/app/shop/A", false},
+		"name too long":          {own, "/app/shop/" + strings.Repeat("a", 64), false},
+		"other prefix":           {own, "/other/shop/worker", false},
+		"other trust domain":     {"evil.test", "/app/shop", false},
+		"other domain, below":    {"evil.test", "/app/shop/worker", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+			if !c.ok {
+				p.cfg.Timeout = 300 * time.Millisecond
+			}
+			a.Register(uidA, "shop")
+			a.SetID(uidA, c.domain, c.path)
+			// The subject differs, as it does for a running pod after a change.
+			r, err := p.Mount(context.Background(), request(uidA, "shop", map[string]string{
+				"type":    "custom",
+				"subject": "changed",
+			}))
+			if !c.ok {
+				if err == nil || r != nil {
+					t.Error("accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := files(r)
+			pair, err := tls.X509KeyPair([]byte(f["tls.crt"]), []byte(f["tls.key"]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "spiffe://" + c.domain + c.path
+			if id := pair.Leaf.URIs[0].String(); id != want {
+				t.Errorf("certificate has %q", id)
+			}
+			for _, file := range []string{"token-entra", "token-vault"} {
+				if sub, _ := claims(t, f[file]); sub != want {
+					t.Errorf("%s has %q", file, sub)
+				}
+			}
+		})
+	}
+}
+
+// Both IDs are allowed, but the certificate and the token must have the same.
+func TestIDChangesDuringARequest(t *testing.T) {
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	p.cfg.Tokens = map[string]string{"token": "vault"}
+	a.Register(uidA, "shop")
+	const changed = "spiffe://example.test/app/shop/worker"
+	calls := 0
+	a.ChangeToken = func(r *delegated.FetchJWTSVIDsResponse) {
+		if calls++; calls == 1 {
+			c := proto.CloneOf(r.Svids[0])
+			c.Id.Path = "/app/shop/worker"
+			c.Token = fakeagent.Token(changed, []string{"vault"}, time.Now().Add(time.Hour))
+			r.Svids[0] = c
+		}
+	}
+	r, err := p.Mount(context.Background(), request(uidA, "shop", map[string]string{"type": "custom"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub, _ := claims(t, files(r)["token"]); sub != "spiffe://example.test/app/shop" || calls != 2 {
+		t.Errorf("got %q after %d calls", sub, calls)
+	}
+}
+
+func TestClassName(t *testing.T) {
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	a.Register(uidA, "shop")
+	for name, c := range map[string]struct {
+		class, account string
+		ok             bool
+	}{
+		"shared":                  {"workload-identity", "runner", true},
+		"shared, no account":      {"workload-identity", "", true},
+		"the service account's":   {"runner", "runner", true},
+		"someone else's":          {"runner", "job", false},
+		"longer than the account": {"runner-x", "runner", false},
+		"no account":              {"runner", "", false},
+		"neither":                 {"", "", false},
+		"no class":                {"", "runner", false},
+	} {
+		for _, kind := range []string{"app", "custom"} {
+			asked := len(a.Asked)
+			r, err := p.Mount(context.Background(), request(uidA, "shop", map[string]string{
+				"type":             kind,
+				attrClass:          c.class,
+				attrServiceAccount: c.account,
+			}))
+			if c.ok {
+				if err != nil {
+					t.Errorf("%s, %s: %v", name, kind, err)
+				}
+				continue
+			}
+			if r != nil || status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "service account") {
+				t.Errorf("%s, %s: unclear or no error: %v", name, kind, err)
+			}
+			if len(a.Asked) != asked {
+				t.Errorf("%s, %s: SPIRE was asked", name, kind)
+			}
+		}
+	}
+
+	// The attribute is not there at all.
+	req := request(uidA, "shop", map[string]string{attrClass: "runner"})
+	var attrs map[string]string
+	if err := json.Unmarshal([]byte(req.Attributes), &attrs); err != nil {
+		t.Fatal(err)
+	}
+	delete(attrs, attrServiceAccount)
+	b, _ := json.Marshal(attrs)
+	req.Attributes = string(b)
+	if r, err := p.Mount(context.Background(), req); err == nil || r != nil {
+		t.Error("accepted without a service account")
 	}
 }
 
@@ -526,6 +704,7 @@ func TestConfigIsChecked(t *testing.T) {
 	ok := Config{
 		TrustDomain: "x",
 		IDPrefix:    "/app/",
+		ClassName:   "c",
 		KubeletPods: "/p",
 		Timeout:     1,
 		RetryDelay:  1,
@@ -533,6 +712,7 @@ func TestConfigIsChecked(t *testing.T) {
 	cases := map[string]func(*Config){
 		"trust domain": func(c *Config) { c.TrustDomain = "" },
 		"prefix":       func(c *Config) { c.IDPrefix = "app" },
+		"class name":   func(c *Config) { c.ClassName = "" },
 		"replaces key": func(c *Config) { c.Tokens = map[string]string{"tls.key": "a"} },
 		"climbs":       func(c *Config) { c.Tokens = map[string]string{"../a": "a"} },
 		"no audience":  func(c *Config) { c.Tokens = map[string]string{"a": ""} },

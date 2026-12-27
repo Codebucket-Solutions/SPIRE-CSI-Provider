@@ -13,17 +13,60 @@ the pod can start with an empty folder.
 
 ## How a pod is identified
 
-- Only the pod namespace and UID that the kubelet reports are used.
-- The SPIFFE ID must be `spiffe://<trust domain><id prefix><namespace>`. Any other answer is refused.
+- The pod's namespace, UID and service account are the ones the kubelet reports. SPIRE is asked by UID.
+- The pod's `SecretProviderClass` must be named `workload-identity` (`-class-name`) or after the pod's
+  service account. A CI job's pod therefore cannot use the class meant for the runner's service account.
+  Any other name is refused.
+- The certificate and every token have the same SPIFFE ID, inside the pod's own namespace.
 - Token audiences are set on the command line. `{namespace}` in an audience becomes the pod's namespace,
   for example `-token=token=app://{namespace}`. `{app}` is the namespace without the `-environment-suffix`
   at its end: with `-environment-suffix=-staging`, `shop` and `shop-staging` both get `app://shop` from
   `app://{app}`. Environments then share an audience, so receivers must also check the SPIFFE ID (subject).
-- With `-audience-pattern`, the `audience` parameter of the `SecretProviderClass` replaces the token's audience.
-  The regular expression must match the whole value, otherwise the request is refused. It needs exactly one
-  `-token`. Without the parameter, the configured audience is used. A pod's inline `volumeAttributes` can
-  override the class, so if only the class may choose, block an `audience` attribute there with an admission policy.
 - All other settings in the pod or its `SecretProviderClass` are ignored.
+
+## The two types
+
+The `type` parameter of the class decides what else it may choose.
+
+**`app`**, also when `type` is absent or anything other than `custom`. Everything is fixed: the ID is
+`spiffe://<trust domain><id prefix><namespace>` and the audience is the configured one. The `subject` and
+`audience` parameters are ignored, so a mistake there never stops the renewals of running pods. Use an
+admission policy to refuse new pods of such a class, with a clear message.
+
+```yaml
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: workload-identity
+  namespace: shop
+spec:
+  provider: spire
+  parameters:
+    type: app # the driver requires at least one parameter
+```
+
+**`custom`** may choose two things, both optional:
+
+- `audience` replaces the configured audience. It needs `-audience-pattern`, which must match the whole
+  value, otherwise the request is refused, and exactly one `-token`. Without the pattern it is ignored.
+- `subject` is not read by the provider. An admission rule must copy it to the pod's registration in SPIRE.
+  The provider accepts the registered ID if it is `<id prefix><namespace>` or `<id prefix><namespace>/<name>`,
+  where `<name>` is one segment of lower-case letters, digits and `-`, at most 63 characters. A running pod
+  keeps its registered ID until it is restarted, even if the class changes.
+
+```yaml
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: worker # pods with the service account "worker"
+  namespace: shop
+spec:
+  provider: spire
+  parameters:
+    type: custom
+    subject: spiffe://example.org/app/shop/worker
+    audience: app://bank
+```
 
 ## Requirements
 
@@ -50,6 +93,7 @@ gh attestation verify oci://ghcr.io/codebucket-solutions/spire-csi-provider:<ver
 | `-trust-domain` | required |
 | `-token file=audience` | none, repeatable |
 | `-audience-pattern` | none (the `audience` parameter is ignored) |
+| `-class-name` | `workload-identity` |
 | `-id-prefix` | `/app/` |
 | `-environment-suffix` | none |
 | `-socket` | `/provider/spire.sock` |
@@ -58,24 +102,14 @@ gh attestation verify oci://ghcr.io/codebucket-solutions/spire-csi-provider:<ver
 | `-metrics-address` | `:8080` (`/metrics`, `/healthz`, `/readyz`) |
 | `-timeout` | `25s` |
 
-## In each namespace
-
-```yaml
-apiVersion: secrets-store.csi.x-k8s.io/v1
-kind: SecretProviderClass
-metadata:
-  name: identity
-spec:
-  provider: spire
-  parameters:
-    audience: app://shop # optional, used only with -audience-pattern
-    # The driver requires a parameter. Without any other, set version: "1", which is ignored.
-```
-
 ## Security
 
-**With `-audience-pattern`, whoever can write a `SecretProviderClass` or a pod's volume attributes chooses
-the token audience. The cluster must protect both.**
+**A pod's inline `volumeAttributes` override the parameters of its class. Block `type`, `audience` and
+`subject` there with an admission policy. Otherwise any pod can make itself `custom` and choose its audience.**
+
+Whoever can write a `SecretProviderClass` of type `custom` chooses the token audience and, through the
+admission rule, the name below the namespace. The cluster must protect these classes. The class name rule
+does not stop someone who can choose a pod's service account.
 
 The provider can get the identity of every pod on its node, so treat it like root on that node.
 It needs root to open the two sockets, but not a privileged container. Never give
