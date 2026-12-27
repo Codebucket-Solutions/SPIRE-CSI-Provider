@@ -220,6 +220,44 @@ func TestAudienceHasTheNamespace(t *testing.T) {
 	}
 }
 
+func TestEnvironmentsShareAnAudience(t *testing.T) {
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	p.cfg.Tokens = map[string]string{"token": "app://{app}"}
+	p.cfg.EnvironmentSuffix = "-staging"
+	for uid, c := range map[string]struct{ ns, app string }{
+		uidA: {"shop", "shop"},
+		uidB: {"shop-staging", "shop"},
+
+		"cccccccc-0000-4000-8000-000000000003": {"shop-staging-x", "shop-staging-x"},
+		"dddddddd-0000-4000-8000-000000000004": {"shop-staging-staging", "shop-staging"},
+	} {
+		a.Register(uid, c.ns)
+		r, err := p.Mount(context.Background(), request(uid, c.ns, map[string]string{
+			"app":                "evil",
+			"environment-suffix": "-x",
+			"environmentSuffix":  "-x",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var claims struct {
+			Sub string
+			Aud []string
+		}
+		payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(files(r)["token"], ".")[1])
+		if err := json.Unmarshal(payload, &claims); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(claims.Aud, []string{"app://" + c.app}) {
+			t.Errorf("audience for %s is %q", c.ns, claims.Aud)
+		}
+		if claims.Sub != "spiffe://example.test/app/"+c.ns {
+			t.Errorf("SPIFFE ID for %s is %q", c.ns, claims.Sub)
+		}
+	}
+}
+
 func TestRejectsBadRequests(t *testing.T) {
 	p, a, _, _ := setup(t, time.Second, io.Discard)
 	a.Register(uidA, "shop")
@@ -419,6 +457,13 @@ func TestConfigIsChecked(t *testing.T) {
 		change(&c)
 		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
 			t.Errorf("%s was accepted", name)
+		}
+	}
+	for _, suffix := range []string{"staging", "-", "-staging-", "-Staging", "-a.b", "-a/b", "-staging\n"} {
+		c := ok
+		c.EnvironmentSuffix = suffix
+		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
+			t.Errorf("suffix %q was accepted", suffix)
 		}
 	}
 }

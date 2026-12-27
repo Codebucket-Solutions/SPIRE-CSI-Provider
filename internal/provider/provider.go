@@ -47,6 +47,7 @@ var (
 	uidPattern       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	namespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 	fileNamePattern  = regexp.MustCompile(`^[a-z0-9][-.a-z0-9]{0,62}$`)
+	suffixPattern    = regexp.MustCompile(`^-[-a-z0-9]*[a-z0-9]$`)
 )
 
 // Version is set when a release is built.
@@ -54,12 +55,13 @@ var Version = "0.0.0"
 
 // Config is set by the operator. Nothing in it can be changed by an application.
 type Config struct {
-	TrustDomain string
-	IDPrefix    string            // for example /app/
-	Tokens      map[string]string // file name to audience, which may contain {namespace}
-	KubeletPods string            // for example /var/lib/kubelet/pods
-	Timeout     time.Duration     // longest time spent on one request
-	RetryDelay  time.Duration     // first delay between attempts
+	TrustDomain       string
+	IDPrefix          string            // for example /app/
+	Tokens            map[string]string // file name to audience, which may contain {namespace} and {app}
+	EnvironmentSuffix string            // for example -staging; {app} is the namespace without it
+	KubeletPods       string            // for example /var/lib/kubelet/pods
+	Timeout           time.Duration     // longest time spent on one request
+	RetryDelay        time.Duration     // first delay between attempts
 }
 
 // Provider implements the Secrets Store CSI Driver provider API.
@@ -86,6 +88,10 @@ func New(
 	}
 	if !path.IsAbs(cfg.KubeletPods) || cfg.Timeout <= 0 || cfg.RetryDelay <= 0 {
 		return nil, errors.New("the kubelet pods path must be absolute and the times positive")
+	}
+	// No namespace starts with -, so removing the suffix never leaves {app} empty.
+	if cfg.EnvironmentSuffix != "" && !suffixPattern.MatchString(cfg.EnvironmentSuffix) {
+		return nil, errors.New("the environment suffix must start with - and be part of a namespace")
 	}
 	reserved := []string{"tls.crt", "tls.key", "ca.crt"}
 	for name, audience := range cfg.Tokens {
@@ -243,8 +249,12 @@ func (p *Provider) fetch(ctx context.Context, who pod) (map[string][]byte, error
 		"tls.key": key,
 		"ca.crt":  encodeCerts(bundle),
 	}
+	placeholders := strings.NewReplacer(
+		"{namespace}", who.namespace,
+		"{app}", strings.TrimSuffix(who.namespace, p.cfg.EnvironmentSuffix),
+	)
 	for name, audience := range p.cfg.Tokens {
-		audience = strings.ReplaceAll(audience, "{namespace}", who.namespace)
+		audience = placeholders.Replace(audience)
 		token, err := p.token(ctx, selectors, id, audience)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
