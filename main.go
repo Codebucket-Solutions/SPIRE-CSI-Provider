@@ -49,6 +49,7 @@ func run(log *slog.Logger) error {
 	flag.StringVar(&cfg.IDPrefix, "id-prefix", "/app/", "path before the namespace in a SPIFFE ID")
 	flag.StringVar(&cfg.KubeletPods, "kubelet-pods", "/var/lib/kubelet/pods", "kubelet pods folder")
 	flag.StringVar(&cfg.EnvironmentSuffix, "environment-suffix", "", "namespace ending that {app} leaves out, for example -staging")
+	flag.StringVar(&cfg.AudiencePattern, "audience-pattern", "", "regular expression for the audience a SecretProviderClass or pod may choose; needs exactly one -token")
 	flag.DurationVar(&cfg.Timeout, "timeout", 25*time.Second, "longest time to spend on one request")
 	flag.Func("token", "token file and its audience, as file=audience; {namespace} is the pod's namespace, {app} the namespace without -environment-suffix; repeatable", func(v string) error {
 		name, audience, ok := strings.Cut(v, "=")

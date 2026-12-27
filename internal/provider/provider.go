@@ -2,7 +2,8 @@
 // with the SPIFFE identity that SPIRE has assigned to the pod.
 //
 // The pod is identified only by what the kubelet reports. Every other setting
-// in a request comes from the pod or its namespace and is ignored.
+// in a request comes from the pod or its namespace and is ignored, except the
+// token audience when the operator allows it.
 package provider
 
 import (
@@ -34,6 +35,7 @@ const (
 	attrNamespace = "csi.storage.k8s.io/pod.namespace"
 	attrPodName   = "csi.storage.k8s.io/pod.name"
 	attrPodUID    = "csi.storage.k8s.io/pod.uid"
+	attrAudience  = "audience" // from the class or the pod's volume attributes
 
 	// Only the pod mounts the volume, and its user ID is not known here.
 	fileMode = 0o444
@@ -53,12 +55,13 @@ var (
 // Version is set when a release is built.
 var Version = "0.0.0"
 
-// Config is set by the operator. Nothing in it can be changed by an application.
+// Config is set by the operator.
 type Config struct {
 	TrustDomain       string
 	IDPrefix          string            // for example /app/
 	Tokens            map[string]string // file name to audience, which may contain {namespace} and {app}
 	EnvironmentSuffix string            // for example -staging; {app} is the namespace without it
+	AudiencePattern   string            // audiences a class or pod may choose; empty allows none
 	KubeletPods       string            // for example /var/lib/kubelet/pods
 	Timeout           time.Duration     // longest time spent on one request
 	RetryDelay        time.Duration     // first delay between attempts
@@ -72,6 +75,7 @@ type Provider struct {
 	log      *slog.Logger
 	requests *prometheus.CounterVec
 	duration prometheus.Histogram
+	allowed  *regexp.Regexp // audiences on request; nil ignores the parameter
 }
 
 func New(
@@ -100,6 +104,21 @@ func New(
 		}
 	}
 
+	var allowed *regexp.Regexp
+	if cfg.AudiencePattern != "" {
+		// Checked alone first, so that a stray ) cannot escape the anchors.
+		if _, err := regexp.Compile(cfg.AudiencePattern); err != nil {
+			return nil, fmt.Errorf("invalid audience pattern: %w", err)
+		}
+		var err error
+		if allowed, err = regexp.Compile("^(?:" + cfg.AudiencePattern + ")$"); err != nil {
+			return nil, fmt.Errorf("invalid audience pattern: %w", err)
+		}
+		if len(cfg.Tokens) != 1 {
+			return nil, errors.New("an audience pattern needs exactly one token")
+		}
+	}
+
 	requests := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "spire_csi_provider_requests_total",
 		Help: "Mount and renewal requests by result.",
@@ -124,6 +143,7 @@ func New(
 		log:      log,
 		requests: requests,
 		duration: duration,
+		allowed:  allowed,
 	}, nil
 }
 
@@ -145,13 +165,15 @@ func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.Mount
 	start := time.Now()
 	defer func() { p.duration.Observe(time.Since(start).Seconds()) }()
 
-	who, err := p.identifyPod(req)
+	who, attrs, err := p.identifyPod(req)
 	if err != nil {
-		p.requests.WithLabelValues("rejected").Inc()
-		p.log.Warn("request rejected", "reason", err.Error())
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, p.reject(p.log, err)
 	}
 	log := p.log.With("namespace", who.namespace, "pod", who.name, "pod_uid", who.uid)
+	audience, err := p.classAudience(attrs)
+	if err != nil {
+		return nil, p.reject(log, err)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
@@ -161,7 +183,7 @@ func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.Mount
 	delay := p.cfg.RetryDelay
 	var last error
 	for attempt := 1; ; attempt++ {
-		files, err := p.fetch(ctx, who)
+		files, err := p.fetch(ctx, who, audience)
 		if err == nil {
 			p.requests.WithLabelValues("ok").Inc()
 			if attempt > 1 {
@@ -192,6 +214,12 @@ func (p *Provider) Mount(ctx context.Context, req *csi.MountRequest) (*csi.Mount
 	}
 }
 
+func (p *Provider) reject(log *slog.Logger, err error) error {
+	p.requests.WithLabelValues("rejected").Inc()
+	log.Warn("request rejected", "reason", err.Error())
+	return status.Error(codes.InvalidArgument, err.Error())
+}
+
 // Ready checks that the agent answers and accepts this provider as a delegate.
 func (p *Provider) Ready(ctx context.Context) error {
 	_, err := p.bundle(ctx)
@@ -199,11 +227,11 @@ func (p *Provider) Ready(ctx context.Context) error {
 }
 
 // identifyPod uses only values that the kubelet overwrites, so a pod or a
-// SecretProviderClass cannot supply its own.
-func (p *Provider) identifyPod(req *csi.MountRequest) (pod, error) {
+// SecretProviderClass cannot supply its own. It also returns all attributes.
+func (p *Provider) identifyPod(req *csi.MountRequest) (pod, map[string]string, error) {
 	var attrs map[string]string
 	if err := json.Unmarshal([]byte(req.GetAttributes()), &attrs); err != nil {
-		return pod{}, errors.New("attributes are not valid")
+		return pod{}, nil, errors.New("attributes are not valid")
 	}
 	who := pod{
 		namespace: attrs[attrNamespace],
@@ -211,10 +239,10 @@ func (p *Provider) identifyPod(req *csi.MountRequest) (pod, error) {
 		uid:       attrs[attrPodUID],
 	}
 	if !namespacePattern.MatchString(who.namespace) {
-		return pod{}, errors.New("pod namespace is missing or not valid")
+		return pod{}, nil, errors.New("pod namespace is missing or not valid")
 	}
 	if !uidPattern.MatchString(who.uid) {
-		return pod{}, errors.New("pod UID is missing or not valid")
+		return pod{}, nil, errors.New("pod UID is missing or not valid")
 	}
 
 	// If podInfoOnMount is ever turned off, a pod can forge the attributes above.
@@ -222,12 +250,25 @@ func (p *Provider) identifyPod(req *csi.MountRequest) (pod, error) {
 	target := req.GetTargetPath()
 	volumes := p.cfg.KubeletPods + "/" + who.uid + "/volumes/"
 	if path.Clean(target) != target || !strings.HasPrefix(target, volumes) {
-		return pod{}, errors.New("target path does not belong to the pod")
+		return pod{}, nil, errors.New("target path does not belong to the pod")
 	}
-	return who, nil
+	return who, attrs, nil
 }
 
-func (p *Provider) fetch(ctx context.Context, who pod) (map[string][]byte, error) {
+// classAudience returns the requested audience, or "" to use the configured one.
+// The pod's volume attributes override those of its SecretProviderClass.
+func (p *Provider) classAudience(attrs map[string]string) (string, error) {
+	audience, set := attrs[attrAudience]
+	if p.allowed == nil || !set {
+		return "", nil
+	}
+	if audience == "" || !p.allowed.MatchString(audience) {
+		return "", errors.New("the audience parameter of the SecretProviderClass is not allowed")
+	}
+	return audience, nil
+}
+
+func (p *Provider) fetch(ctx context.Context, who pod, classAudience string) (map[string][]byte, error) {
 	id := "spiffe://" + p.cfg.TrustDomain + p.cfg.IDPrefix + who.namespace
 	selectors := []*types.Selector{{Type: "k8s", Value: "pod-uid:" + who.uid}}
 
@@ -255,6 +296,9 @@ func (p *Provider) fetch(ctx context.Context, who pod) (map[string][]byte, error
 	)
 	for name, audience := range p.cfg.Tokens {
 		audience = placeholders.Replace(audience)
+		if classAudience != "" {
+			audience = classAudience // New allows only one token in this case
+		}
 		token, err := p.token(ctx, selectors, id, audience)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)

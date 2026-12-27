@@ -161,7 +161,7 @@ func TestDeliversFiveFiles(t *testing.T) {
 }
 
 // The pod and its SecretProviderClass control every attribute except those the
-// kubelet sets. None of them may have any effect.
+// kubelet sets. Without an audience pattern, none of them may have any effect.
 func TestApplicationSettingsAreIgnored(t *testing.T) {
 	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
 	a.Register(uidA, "shop", "x")
@@ -354,6 +354,91 @@ func TestRejectsWrongAnswers(t *testing.T) {
 	check("registered to another namespace", func(a *fakeagent.Agent) { a.Register(uidA, "bank") })
 }
 
+func claims(t *testing.T, token string) (sub string, aud []string) {
+	t.Helper()
+	var c struct {
+		Sub string
+		Aud []string
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	if err == nil {
+		err = json.Unmarshal(payload, &c)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Sub, c.Aud
+}
+
+// classSetup gives a provider that lets the class choose the audience.
+func classSetup(t *testing.T, pattern string) (*Provider, *fakeagent.Agent) {
+	t.Helper()
+	p, a, _, _ := setup(t, 2*time.Second, io.Discard)
+	cfg := p.cfg
+	cfg.Tokens = map[string]string{"token": "app://{namespace}"}
+	cfg.AudiencePattern = pattern
+	p, err := New(cfg, p.agent, p.log, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Register(uidA, "shop-staging")
+	return p, a
+}
+
+func TestAudienceFromTheClass(t *testing.T) {
+	for name, c := range map[string]struct {
+		pattern string
+		extra   map[string]string
+		want    string
+	}{
+		"class":      {`app://[a-z-]+`, map[string]string{"audience": "app://shop"}, "app://shop"},
+		"absent":     {`app://[a-z-]+`, nil, "app://shop-staging"},
+		"no pattern": {"", map[string]string{"audience": "app://shop"}, "app://shop-staging"},
+		"ignored":    {"", map[string]string{"audience": ""}, "app://shop-staging"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := classSetup(t, c.pattern)
+			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", c.extra))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, aud := claims(t, files(r)["token"]); !slices.Equal(aud, []string{c.want}) {
+				t.Errorf("audience is %q", aud)
+			}
+		})
+	}
+}
+
+func TestRefusesOtherAudiences(t *testing.T) {
+	for pattern, values := range map[string][]string{
+		`app://[a-z]+`:      {"", "vault", "app://shop\n", "\napp://shop", "xapp://shop", "app://shop/x"},
+		`app://a|app://b`:   {"app://ax", "xapp://b"},
+		`.*`:                {""},
+		`(?m)app://[a-z]+$`: {"app://shop\nvault"},
+	} {
+		p, a := classSetup(t, pattern)
+		for _, value := range values {
+			r, err := p.Mount(context.Background(), request(uidA, "shop-staging", map[string]string{
+				"audience": value,
+				"other":    "do-not-repeat",
+			}))
+			if err == nil || r != nil {
+				t.Errorf("%q was accepted by %q", value, pattern)
+				continue
+			}
+			if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "audience parameter") {
+				t.Errorf("unclear error for %q: %v", value, err)
+			}
+			if strings.Contains(err.Error(), "do-not-repeat") {
+				t.Error("the error repeats other attributes")
+			}
+		}
+		if len(a.Asked) != 0 {
+			t.Error("SPIRE was asked for a rejected request")
+		}
+	}
+}
+
 func TestWaitsForRegistration(t *testing.T) {
 	p, a, _, _ := setup(t, 5*time.Second, io.Discard)
 	p.cfg.RetryDelay = time.Minute // it must not need a second attempt
@@ -464,6 +549,21 @@ func TestConfigIsChecked(t *testing.T) {
 		c.EnvironmentSuffix = suffix
 		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
 			t.Errorf("suffix %q was accepted", suffix)
+		}
+	}
+	one := map[string]string{"a": "a"}
+	for _, pattern := range []string{"(", "a)|(b", `\Qa`} {
+		c := ok
+		c.Tokens, c.AudiencePattern = one, pattern
+		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
+			t.Errorf("pattern %q was accepted", pattern)
+		}
+	}
+	for _, tokens := range []map[string]string{nil, {"a": "a", "b": "b"}} {
+		c := ok
+		c.Tokens, c.AudiencePattern = tokens, "a"
+		if _, err := New(c, nil, slog.Default(), prometheus.NewRegistry()); err == nil {
+			t.Errorf("a pattern with %d tokens was accepted", len(tokens))
 		}
 	}
 }
