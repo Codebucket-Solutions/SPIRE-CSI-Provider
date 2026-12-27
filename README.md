@@ -16,7 +16,10 @@ the pod can start with an empty folder.
 - Only the pod namespace and UID that the kubelet reports are used.
 - The SPIFFE ID must be `spiffe://<trust domain><id prefix><namespace>`. Any other answer is refused.
 - Token audiences are set on the command line. `{namespace}` in an audience becomes the pod's namespace,
-  for example `-token=token=app://{namespace}`. Settings in the pod or its `SecretProviderClass` are ignored.
+  for example `-token=token=app://{namespace}`. `{app}` is the namespace without the `-environment-suffix`
+  at its end: with `-environment-suffix=-staging`, `shop` and `shop-staging` both get `app://shop` from
+  `app://{app}`. Environments then share an audience, so receivers must also check the SPIFFE ID (subject).
+  Settings in the pod or its `SecretProviderClass` are ignored.
 
 ## Requirements
 
@@ -43,6 +46,7 @@ gh attestation verify oci://ghcr.io/codebucket-solutions/spire-csi-provider:<ver
 | `-trust-domain` | required |
 | `-token file=audience` | none, repeatable |
 | `-id-prefix` | `/app/` |
+| `-environment-suffix` | none |
 | `-socket` | `/provider/spire.sock` |
 | `-admin-socket` | `/run/spire/private/admin.sock` |
 | `-kubelet-pods` | `/var/lib/kubelet/pods` |
